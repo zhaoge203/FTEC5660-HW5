@@ -49,56 +49,203 @@ WORKERS = 16        # questions answered at the same time
 # The analyst's first instructions. You may change them, but remember: we
 # grade on another desk, so do not write this desk's house style here.
 INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "You are an analyst at an equity research desk. Answer questions about "
+    "company annual reports using only the supplied table and notes. Identify "
+    "the requested rows, columns, periods, and units before calculating. Learn "
+    "and apply the desk's general conventions from the instructions; never "
+    "special-case a company or question ID. Show precise numeric answers and "
+    "do not introduce rounding rules."
 )
 
-# The reply format is added after the instructions on every call.
+# The reply format is added after the instructions on every call.  The formula
+# lets answer() use the provided safe calculator instead of trusting mental
+# arithmetic; the numeric field remains a fallback for an invalid formula.
 ANSWER_FORMAT = """
-Reply with JSON only: {"answer": <a number>}
+Reply with JSON only: {"formula": "<arithmetic expression>", "answer": <a number>}
+The formula must contain only numeric literals, parentheses, + - * / **, and
+must calculate the requested answer from values in the report. Do not use round().
 Give amounts in the units of the table (no $ or commas) and percentages as a
 number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
-    """Answer ONE question with the given instructions; return a number.
-
-    ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
-    """
+    """Answer one question, using PAL when the model supplies a valid formula."""
     reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
                 item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    data = parse_json(reply)
+    formula = data.get("formula")
+    if isinstance(formula, str) and formula.strip():
+        calculated = calc(formula)
+        if calculated is not None:
+            return calculated
+    return to_float(data.get("answer"))
+
+
+def _question_kind(question: str) -> str:
+    """Broad, desk-independent groups used only to diversify feedback."""
+    text = question.lower()
+    for token, kind in (("average", "average"), ("ratio", "ratio"),
+                        ("share", "share"), ("by how much", "by_how_much"),
+                        ("growth", "growth"), ("change", "change")):
+        if token in text:
+            return kind
+    return "other"
+
+
+def _stratified_rows(rows: list[dict], limit: int, seed: int) -> list[dict]:
+    """Select a reproducible mixture of question kinds, not one dominant kind."""
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(_question_kind(row["question"]), []).append(row)
+    rng = random.Random(seed)
+    for group in groups.values():
+        rng.shuffle(group)
+    selected: list[dict] = []
+    kinds = sorted(groups)
+    while len(selected) < limit and any(groups.values()):
+        for kind in kinds:
+            if groups[kind] and len(selected) < limit:
+                selected.append(groups[kind].pop())
+    return selected
+
+
+def _clean_instructions(text: str) -> str:
+    """Accept plain text (or an optional JSON wrapper), not markdown fences."""
+    text = text.strip()
+    parsed = parse_json(text)
+    if isinstance(parsed.get("instructions"), str):
+        text = parsed["instructions"].strip()
+    fenced = re.fullmatch(r"```(?:text|markdown)?\s*(.*?)\s*```", text, re.S)
+    if fenced:
+        text = fenced.group(1).strip()
+    text = re.sub(r"^(?:revised |new )?instructions\s*:\s*", "", text,
+                  flags=re.I).strip()
+    return text
+
+
+def _optimizer_prompt(instructions: str, learn_score: float,
+                      wrong: list[dict], correct: list[dict], round_no: int,
+                      attempt: int, best_check: float,
+                      rejected: list[tuple[str, float]]) -> str:
+    """Build feedback-rich but desk-agnostic reflection prompt."""
+    sections = [
+        "Revise an LLM equity analyst's instructions so it learns an unwritten "
+        "house style from corrected examples. The same six question wordings occur "
+        "on other companies and on a held-out desk, so infer GENERAL calculation "
+        "conventions rather than memorising examples.",
+        f"Round {round_no}, attempt {attempt}. Current learn accuracy: "
+        f"{learn_score:.1f}%. Current check accuracy: {best_check:.1f}%.",
+        "CURRENT INSTRUCTIONS:\n" + instructions,
+        "WRONG LEARN EXAMPLES (table, question, analyst answer, desk answer):\n"
+        + "\n\n".join(mistake_text(row) for row in wrong),
+    ]
+    if correct:
+        sections.append(
+            "ALREADY-CORRECT EXAMPLES (preserve their successful behaviour):\n"
+            + "\n\n".join(mistake_text(row) for row in correct))
+    if rejected:
+        feedback = []
+        for old_instructions, old_score in rejected[-2:]:
+            feedback.append(f"Check score {old_score:.1f}%:\n{old_instructions}")
+        sections.append("REJECTED REWRITES THIS ROUND; do not repeat their "
+                        "unsuccessful changes:\n" + "\n\n".join(feedback))
+    sections.append(
+        "Compare the table values, analyst answers, and desk answers. Infer rules "
+        "for each question kind: amount versus percentage, total versus per-period "
+        "average, sign and direction, denominator, ratio scaling, and treatment of "
+        "missing or negative values. Use the correct examples to avoid breaking "
+        "rules that already work. If evidence is ambiguous, keep the current rule "
+        "rather than guessing. Never include company names, row-specific constants, "
+        "question IDs, or lookup answers. Do not round intermediate calculations or "
+        "require fewer than four final decimals. Return ONLY the complete revised "
+        "instructions as plain text, with no commentary, JSON, or code fences.")
+    return "\n\n".join(sections)
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             max_rounds: int = MAX_ROUNDS) -> tuple[str, list[dict]]:
-    """Your self-improving loop. Return (best instructions, history).
-
-    ``learn`` and ``check`` are lists of answered questions: each item has
-    "id", "report", "question" and "answer" (the desk's correct number).
-
-    Useful helpers (provided below):
-        score(llm, instructions, items)  -> (accuracy %, rows), one row per
-            question: "id", "question", "report", "model_answer",
-            "correct_answer", "correct" (1 or 0)
-        mistake_text(row)  -> one wrong row as text for the optimizer
-        ask(llm, system, user)  -> the model's reply as text
-
-    Suggested steps (Tutorial 11, Part 3):
-        1. score INITIAL_INSTRUCTIONS on learn and on check
-        2. show some mistakes to llm_creative (your optimizer prompt) and
-           ask for better instructions
-        3. score the new instructions on check; keep them only if better
-        4. repeat up to max_rounds times
-
-    history: one dictionary per round, e.g.
-        {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
-    """
-    ### YOUR CODE HERE
+    """Reflect on diverse learn errors, validate rewrites, and hill-climb."""
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    best = INITIAL_INSTRUCTIONS
+    rounds = min(max(0, max_rounds), MAX_ROUNDS)
+    # answer() uses one call per item; reserve 50 calls rather than touching the
+    # hard 1,500-call cutoff. Both models share the same counter.
+    budget = MAX_CALLS - 50
+    if rounds == 0 or llm.calls() + len(check) > budget:
+        return best, history
+
+    best_check, _ = score(llm, best, check)
+    learn_score, learn_rows = score(llm, best, learn)
+    no_keep_streak = 0
+
+    for round_no in range(1, rounds + 1):
+        wrong = [row for row in learn_rows if row["correct"] == 0]
+        correct = [row for row in learn_rows if row["correct"] == 1]
+        if not wrong and best_check >= 99.0:
+            break
+
+        examples = _stratified_rows(wrong, min(18, len(wrong)), round_no)
+        good_examples = _stratified_rows(correct, min(6, len(correct)),
+                                         100 + round_no)
+        rejected: list[tuple[str, float]] = []
+        candidates: list[tuple[str, float, bool]] = []
+
+        for attempt in range(1, 3):
+            if llm.calls() + 1 + len(check) > budget:
+                break
+            prompt = _optimizer_prompt(best, learn_score, examples, good_examples,
+                                       round_no, attempt, best_check, rejected)
+            new = _clean_instructions(ask(
+                llm_creative,
+                "You optimize instruction-following analysts through careful, "
+                "evidence-based reflection. Return only revised instructions.",
+                prompt))
+            if len(new) < 40 or len(new) > 20000 or new == best:
+                rejected.append((new or "(empty reply)", float("-inf")))
+                continue
+            new_check, _ = score(llm, new, check)
+            # Early rewrites must gain at least two questions; near convergence,
+            # a one-question gain is accepted. Equal or worse scores are rejected.
+            margin = 0.5 if best_check >= 90.0 else 1.0
+            kept = new_check > best_check + margin
+            candidates.append((new, new_check, kept))
+            if kept:
+                best = new
+                best_check = new_check
+                break
+            rejected.append((new, new_check))
+            # A second sample is useful only when there is room for it and for
+            # the next learn evaluation if it is accepted.
+            if (attempt == 1 and
+                    llm.calls() + 1 + len(check) + len(learn) > budget):
+                break
+
+        if not candidates:
+            break
+        # One history row per round, recording the best candidate even if the
+        # incumbent was retained. Additional fields make the run auditable.
+        representative = max(candidates, key=lambda entry: entry[1])
+        new, new_check, kept = representative
+        if any(entry[2] for entry in candidates):
+            representative = next(entry for entry in candidates if entry[2])
+            new, new_check, kept = representative
+        history.append({"round": round_no, "check_score": new_check,
+                        "best_check_score": best_check, "kept": kept,
+                        "attempts": len(candidates), "learn_score": learn_score,
+                        "instructions": new})
+
+        if kept:
+            no_keep_streak = 0
+            if round_no < rounds:
+                if llm.calls() + len(learn) > budget:
+                    break
+                learn_score, learn_rows = score(llm, best, learn)
+        else:
+            no_keep_streak += 1
+            if no_keep_streak >= 2 and (round_no >= 3 or best_check >= 95.0):
+                break
+
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
